@@ -94,6 +94,42 @@ export interface ReleaseResult {
   created: boolean;
 }
 
+type ReleaseMetadataPage = {
+  repository: {
+    releases: {
+      nodes: Array<{ databaseId: number | null; tagName: string } | null>;
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    };
+  } | null;
+};
+
+const releaseMetadataQuery = `
+  query RecentReleases($owner: String!, $repo: String!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+      releases(first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: DESC }) {
+        nodes { databaseId tagName }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+`;
+
+const isRepositoryNotFound = (error: unknown): boolean => {
+  const errors = asRecord(error)?.errors;
+  return (
+    Array.isArray(errors) &&
+    errors.some((entry) => {
+      const detail = asRecord(entry);
+      return (
+        detail?.type === 'NOT_FOUND' &&
+        Array.isArray(detail.path) &&
+        detail.path.length === 1 &&
+        detail.path[0] === 'repository'
+      );
+    })
+  );
+};
+
 type ReleaseNotesParams = {
   owner: string;
   repo: string;
@@ -151,19 +187,14 @@ const releaseCreation404Message = (
   return `GitHub returned 404 while creating the release. ${repositoryAccessGuidance(owner, repo)}${discussionGuidance} GitHub response: ${errorMessage(error)}`;
 };
 
-const releaseLookup404Message = (owner: string, repo: string, error: unknown): string =>
-  `GitHub returned 404 while checking existing releases. ${repositoryAccessGuidance(owner, repo)} GitHub response: ${errorMessage(error)}`;
-
 export interface Releaser {
   getReleaseByTag(params: { owner: string; repo: string; tag: string }): Promise<{ data: Release }>;
 
   createRelease(params: ReleaseMutationParams): Promise<{ data: Release }>;
 
   updateRelease(
-    params: ReleaseMutationParams & {
-      release_id: number;
-      target_commitish: string;
-    },
+    params: ReleaseMutationParams & { release_id: number },
+    existingTarget: string,
   ): Promise<{ data: Release }>;
 
   finalizeRelease(params: {
@@ -174,7 +205,11 @@ export interface Releaser {
     discussion_category_name: string | undefined;
   }): Promise<{ data: Release }>;
 
-  allReleases(params: { owner: string; repo: string }): AsyncIterable<{ data: Release[] }>;
+  releaseCandidatePages(params: {
+    owner: string;
+    repo: string;
+    tag: string;
+  }): AsyncIterable<{ data: Release[] }>;
 
   listReleaseAssets(params: {
     owner: string;
@@ -273,12 +308,14 @@ export class GitHubReleaser implements Releaser {
   }
 
   async updateRelease(
-    params: ReleaseMutationParams & {
-      release_id: number;
-      target_commitish: string;
-    },
+    params: ReleaseMutationParams & { release_id: number },
+    existingTarget: string,
   ): Promise<{ data: Release }> {
-    return this.github.rest.repos.updateRelease(await this.prepareReleaseMutation(params));
+    const update = await this.prepareReleaseMutation(params);
+    // Note generation needs the resolved target. Resending an unchanged target
+    // in the PATCH can require workflow permissions for a title-only edit.
+    if (update.target_commitish === existingTarget) update.target_commitish = undefined;
+    return this.github.rest.repos.updateRelease(update);
   }
 
   async finalizeRelease(params: {
@@ -298,11 +335,60 @@ export class GitHubReleaser implements Releaser {
     });
   }
 
-  allReleases(params: { owner: string; repo: string }): AsyncIterable<{ data: Release[] }> {
-    const updatedParams = { per_page: 100, ...params };
-    return this.github.paginate.iterator(
-      this.github.rest.repos.listReleases.endpoint.merge(updatedParams),
-    );
+  async *releaseCandidatePages({
+    owner,
+    repo,
+    tag,
+  }: {
+    owner: string;
+    repo: string;
+    tag: string;
+  }): AsyncIterable<{ data: Release[] }> {
+    let cursor: string | null = null;
+    do {
+      let page: ReleaseMetadataPage;
+      try {
+        page = await this.github.graphql<ReleaseMetadataPage>(releaseMetadataQuery, {
+          owner,
+          repo,
+          cursor,
+        });
+      } catch (error) {
+        // REST-compatible servers such as Gitea may have no GraphQL endpoint.
+        if (cursor !== null || ![404, 405, 501].includes(getErrorStatus(error) ?? 0)) {
+          throw error;
+        }
+        yield* this.github.paginate.iterator(
+          this.github.rest.repos.listReleases.endpoint.merge({ owner, repo, per_page: 100 }),
+        );
+        return;
+      }
+
+      if (!page.repository) {
+        throw new Error(`Unable to list releases for ${owner}/${repo}`);
+      }
+      const { nodes, pageInfo } = page.repository.releases;
+      const matches: Release[] = [];
+      for (const node of nodes) {
+        if (node?.tagName !== tag) continue;
+        if (node.databaseId === null) throw new Error(`Missing release ID for tag ${tag}`);
+        try {
+          const { data } = await this.github.rest.repos.getRelease({
+            owner,
+            repo,
+            release_id: node.databaseId,
+          });
+          matches.push(data);
+        } catch (error) {
+          // Another job may have removed this draft since the metadata page was read.
+          if (getErrorStatus(error) !== 404) throw error;
+        }
+      }
+      yield { data: matches };
+      if (!pageInfo.hasNextPage) return;
+      if (!pageInfo.endCursor) throw new Error('Missing release pagination cursor');
+      cursor = pageInfo.endCursor;
+    } while (true);
   }
 
   async listReleaseAssets(params: {
@@ -644,14 +730,14 @@ export const release = async (
   try {
     _release = await findTagFromReleases(releaser, owner, repo, tag, maxRetries);
   } catch (error) {
-    if (getErrorStatus(error) === 404) {
-      const diagnostic = releaseLookup404Message(owner, repo, error);
+    const notFound =
+      getErrorStatus(error) === 404 ? '404' : isRepositoryNotFound(error) && 'NOT_FOUND';
+    if (notFound) {
+      const diagnostic = `GitHub returned ${notFound} while checking existing releases. ${repositoryAccessGuidance(owner, repo)} GitHub response: ${errorMessage(error)}`;
       console.log(`⚠️ ${diagnostic}`);
       throw new ReleaseAccessError(diagnostic, error);
     }
-    console.log(
-      `⚠️ Unexpected error fetching GitHub release for tag ${config.github_ref}: ${error}`,
-    );
+    console.log(`⚠️ Unexpected error fetching GitHub release for tag ${tag}: ${error}`);
     throw error;
   }
 
@@ -670,7 +756,7 @@ export const release = async (
   }
 
   try {
-    let existingRelease: Release = _release!;
+    const existingRelease = _release;
     console.log(`Found release ${existingRelease.name} (with id=${existingRelease.id})`);
 
     const release_id = existingRelease.id;
@@ -691,32 +777,51 @@ export const release = async (
     const name = config.input_name || existingRelease.name || tag;
     const workflowBody = releaseBody(config) || '';
     const existingReleaseBody = existingRelease.body || '';
-    const body = concatReleaseBody(
-      existingReleaseBody,
-      workflowBody,
-      resolveBodyConcatStrategy(config),
-    );
+    const strategy = resolveBodyConcatStrategy(config);
+    // Generated notes are attached in prepareReleaseMutation. Sending the old
+    // body as their prefix duplicates the previous generated block on reruns.
+    const body =
+      generate_release_notes && strategy === 'replace'
+        ? workflowBody
+        : concatReleaseBody(existingReleaseBody, workflowBody, strategy);
 
     const prerelease =
       config.input_prerelease !== undefined ? config.input_prerelease : existingRelease.prerelease;
 
     const make_latest = config.input_make_latest;
 
-    const release = await releaser.updateRelease({
-      owner,
-      repo,
-      release_id,
-      tag_name,
-      target_commitish,
-      name,
-      body,
-      draft: existingRelease.draft,
-      prerelease,
-      discussion_category_name,
-      generate_release_notes,
-      make_latest,
-      previous_tag_name,
-    });
+    if (
+      tag_name === existingRelease.tag_name &&
+      (!config.input_name || name === existingRelease.name) &&
+      body === existingReleaseBody &&
+      target_commitish === existingRelease.target_commitish &&
+      prerelease === existingRelease.prerelease &&
+      !generate_release_notes &&
+      make_latest === undefined &&
+      !discussion_category_name
+    ) {
+      console.log(`Release ${tag} metadata is unchanged; skipping the release update`);
+      return { release: existingRelease, created: false };
+    }
+
+    const release = await releaser.updateRelease(
+      {
+        owner,
+        repo,
+        release_id,
+        tag_name,
+        target_commitish,
+        name,
+        body,
+        draft: existingRelease.draft,
+        prerelease,
+        discussion_category_name,
+        generate_release_notes,
+        make_latest,
+        previous_tag_name,
+      },
+      existingRelease.target_commitish,
+    );
     return {
       release: release.data,
       created: false,
@@ -726,9 +831,7 @@ export const release = async (
       throw error;
     }
     if (getErrorStatus(error) !== 404) {
-      console.log(
-        `⚠️ Unexpected error fetching GitHub release for tag ${config.github_ref}: ${error}`,
-      );
+      console.log(`⚠️ Unexpected error updating GitHub release for tag ${tag}: ${error}`);
       throw error;
     }
 
@@ -885,7 +988,7 @@ async function recentReleasesByTag(
   const matches: Release[] = [];
   let pages = 0;
 
-  for await (const page of releaser.allReleases({ owner, repo })) {
+  for await (const page of releaser.releaseCandidatePages({ owner, repo, tag })) {
     matches.push(...page.data.filter((release) => release.tag_name === tag));
     pages += 1;
 

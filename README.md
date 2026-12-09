@@ -26,8 +26,10 @@ Needs `permissions: contents: write`. Add `discussions: write` if you set `discu
 - Reference a **published tag** (`@v1`). `dist/index.cjs` is only on release tags; `@main` will not work.
 - New releases that upload `files` are created as **drafts**, assets go up, then the action publishes. Reusing an existing draft: set `draft: true` to keep it draft; **omit** `draft` to publish after upload. Prereleases **without** files publish immediately unless `draft: true`.
 - Default `github.token` will **not** trigger other `on: release` workflows. Use a PAT when you need that chain.
-- `files` is glob-based. Escape `[` / `]` in literal names. Windows accepts `\` and `/`. `working_directory` makes patterns relative to a subdirectory. GitHub may rewrite asset names that contain emoji or special characters.
-- Unset `name` / `body` / `prerelease` on an existing release leave the old values. Prefer `body_concat_strategy` (`replace` / `append` / `prepend`) over `append_body`. `preserve_order` only serializes uploads; GitHub’s UI order is not controlled here.
+- `files` is glob-based. Overlapping globs upload each path once. Escape `[` / `]` in literal names. Windows accepts `\` and `/`. `working_directory` makes patterns relative to a subdirectory. GitHub may rewrite asset names that contain emoji or special characters.
+- Unset `name` / `body` / `prerelease` on an existing release leave the old values. If those fields are unchanged, the action skips the metadata update and uploads assets. A metadata change GitHub denies fails before upload. Updates omit `target_commitish` when it did not change. Prefer `body_concat_strategy` (`replace` / `append` / `prepend`) over `append_body`. `preserve_order` only serializes uploads; GitHub’s UI order is not controlled here.
+- `generate_release_notes: true` replaces the existing body on reruns. Set `append_body: true` or `body_concat_strategy: append` or `prepend` to keep the old text. Put a manual introduction in `body` or `body_path` on every run if it should survive.
+- Use one publisher per release. Concurrent jobs that overwrite the same asset can delete it out from under each other. Give matrix artifacts distinct names, or publish them from one job.
 - `token: ""` is treated as unset. Omit the input or use `${{ inputs.token || github.token }}` in a composite wrapper.
 
 ## License
