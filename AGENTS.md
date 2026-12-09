@@ -1,19 +1,11 @@
 # actions-gh-release
 
-## Org standards
+Fork of [softprops/action-gh-release](https://github.com/softprops/action-gh-release). The published major is `@v1`. Upstream's current major is `v3`. Do not retag this fork to match upstream.
 
-CI/README/validate conventions live in AppBase `docs/org-standards/` with personal-repo overrides (`personal-repos.md`). GitHub-hosted runners, not Blacksmith. Action-publish track: `release` event → build-and-tag. Quality gate: `pnpm run validate`.
+Port behavioral fixes onto this tree. Do not merge upstream git history. Upstream commits `dist/index.js`, uses npm, and publishes `v3`. This repo builds `dist/index.cjs` in the GitHub `release` workflow and runs checks on Forgejo with `build-node26`. Do not commit `dist/` on `main`.
 
-## Overview
+`action.yml` runs on the Node 24 Actions runtime. CI and `package.json` use Node 26. Leave that split alone.
 
-Creates/updates GitHub Releases and uploads assets (glob `files`, optional checksums). Maintained fork of softprops/action-gh-release. This fork’s published major is `@v1` (Node 24); do not confuse with upstream softprops `v2` / `v3` tags.
+Keep release lookup, updates, upload races, and finalization in `src/github.ts`. Keep parsing and path globs in `src/util.ts`. `src/index.ts` only wires inputs to those two.
 
-## Behavior
-
-Prefer narrow fixes. Keep release/upload/race logic in `src/github.ts` and parsing/paths in `src/util.ts`. Do not grow ad-hoc branches in `src/index.ts`. Source is ESM (`"type": "module"`); the published Action entry must stay **CJS** (`dist/index.cjs`). Do not switch the bundle to ESM. `dist/index.cjs` is only on release tags. CI builds and verifies the bundle; committing `dist/` is not required for PR validate.
-
-New releases that will upload assets are created as **drafts**, assets upload, then finalize publishes. Prereleases **without** files publish immediately unless `draft: true` (so `release.prereleased` still fires). When reusing an existing draft: set `draft: true` to keep it draft; **omit** `draft` to publish after uploads.
-
-`preserve_order` only serializes uploads; GitHub’s release UI/API order is not controlled by this action. Asset filenames with special/emoji characters may be rewritten by GitHub. Unset `name` / `body` / `prerelease` on update leave the existing release values alone. Prefer `body_concat_strategy` (`replace` / `append` / `prepend`) over `append_body`.
-
-`token: ""` clears the input override and falls back to env `GITHUB_TOKEN`. Composite wrappers should omit the input or use `${{ inputs.token || github.token }}`. Default `github.token` will not trigger other workflows on `release` events; use a PAT when that chaining is required. Be careful with `files` glob parsing (brace-aware), Windows `\`/`/`, and literal glob metacharacters.
+Do not put a `permissions` block in `.forgejo` workflows. Forgejo ignores it and warns on every run.
