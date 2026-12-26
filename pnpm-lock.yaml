@@ -201,8 +201,8 @@ importers:
         specifier: ^11.0.5
         version: 11.0.5(@octokit/core@7.0.8)
       glob:
-        specifier: ^15.0.10
-        version: 15.0.10
+        specifier: ^15.0.11
+        version: 15.0.11
       mime-types:
         specifier: ^3.0.2
         version: 3.0.2
@@ -1088,8 +1088,8 @@ packages:
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
 
-  glob@15.0.10:
-    resolution: {integrity: sha512-hl78sqljbrc9wePN2ymY7j+5MHz9cke4ts6N8mz319Iviiky46bDXhtP1mInQgxegnnF87aINzYCv+JKpPxA2Q==}
+  glob@15.0.11:
+    resolution: {integrity: sha512-MmWlt9JQWYHxIdc/963VxCNq92+3+N3urJ5rTzMba3qwHxL8GLUww7++vWLluJiA3B2kUus3/pQpZ0w9r07GyQ==}
     engines: {node: 20 || >=22}
 
   js-tokens@10.0.0:
@@ -1935,7 +1935,7 @@ snapshots:
   fsevents@2.3.3:
     optional: true
 
-  glob@15.0.10:
+  glob@15.0.11:
     dependencies:
       minimatch: 11.0.22
       path-scurry: 4.1.5
